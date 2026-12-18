@@ -71,7 +71,7 @@ func usePersonSession(t *testing.T) *Session {
 
 func (at *apiAccessTest) token(role string, expiresInDays int) string {
 	at.t.Helper()
-	created, err := rpcCreateAPIToken("test-"+role, role, "api", expiresInDays)
+	created, err := rpcCreateAPIToken("test-"+role, role, "api", expiresInDays, false, 0)
 	if err != nil {
 		at.t.Fatal(err)
 	}
@@ -200,7 +200,7 @@ func TestAPITokenExpiry(t *testing.T) {
 		t.Fatalf("at expiry: got status %d message %q", got.status, got.Error.Message)
 	}
 
-	if _, err := rpcCreateAPIToken("far", "view", "api", apiTokenMaxExpiryDays+1); err == nil {
+	if _, err := rpcCreateAPIToken("far", "view", "api", apiTokenMaxExpiryDays+1, false, 0); err == nil {
 		t.Errorf("a token with an expiry of %d days was created", apiTokenMaxExpiryDays+1)
 	}
 }
@@ -215,11 +215,11 @@ func TestTokenTypingStops(t *testing.T) {
 		keys[0] = 4
 		typing[i] = hidrpc.KeyboardMacroStep{Keys: keys, Delay: 10}
 	}
-	created, err := rpcCreateAPIToken("typist", "control", "api", 0)
+	created, err := rpcCreateAPIToken("typist", "control", "api", 0, false, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	short, err := rpcCreateAPIToken("short", "control", "api", 1)
+	short, err := rpcCreateAPIToken("short", "control", "api", 1, false, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -284,7 +284,7 @@ func TestTokenTypingStops(t *testing.T) {
 
 func TestTokenTypingDoesNotStopARunningMacro(t *testing.T) {
 	setupAPIAccessTest(t)
-	created, err := rpcCreateAPIToken("typist", "control", "api", 0)
+	created, err := rpcCreateAPIToken("typist", "control", "api", 0, false, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -533,5 +533,226 @@ func TestAPILastUseIsSavedAtMostHourly(t *testing.T) {
 	at.call("Bearer "+secret, "getDeviceID")
 	if saves != 2 {
 		t.Fatalf("a call after one more hour saved the config %d times in total", saves)
+	}
+}
+
+// rotating creates a rotatable token and returns its secret.
+func (at *apiAccessTest) rotatingToken(role string, expiresInDays, maxChainDays int) string {
+	at.t.Helper()
+	created, err := rpcCreateAPIToken("rotating-"+role, role, "api", expiresInDays, true, maxChainDays)
+	if err != nil {
+		at.t.Fatal(err)
+	}
+	return created.Token
+}
+
+// rotate calls rotateApiToken with a secret and returns the new secret.
+func (at *apiAccessTest) rotate(secret string) (string, apiTestResponse) {
+	at.t.Helper()
+	got := at.call("Bearer "+secret, "rotateApiToken")
+	if got.Error.Code != 0 {
+		return "", got
+	}
+	result, ok := got.Result.(map[string]any)
+	if !ok {
+		at.t.Fatalf("rotateApiToken returned %v", got.Result)
+	}
+	next, _ := result["token"].(string)
+	return next, got
+}
+
+func (at *apiAccessTest) works(secret string) bool {
+	at.t.Helper()
+	return at.call("Bearer "+secret, "getDeviceID").status == http.StatusOK
+}
+
+func TestRotationIsOptIn(t *testing.T) {
+	at := setupAPIAccessTest(t)
+	secret := at.token("admin", 0)
+	if _, got := at.rotate(secret); got.Error.Code == 0 {
+		t.Fatal("a token created without rotation rotated")
+	}
+	if _, err := rpcCreateAPIToken("x", "view", "api", 0, false, 30); err == nil {
+		t.Error("maxChainDays without rotatable was accepted")
+	}
+	if _, err := rpcCreateAPIToken("x", "view", "api", 0, true, apiTokenMaxExpiryDays+1); err == nil {
+		t.Error("a chain longer than the maximum was accepted")
+	}
+}
+
+func TestRotationKeepsIdentityAndRole(t *testing.T) {
+	at := setupAPIAccessTest(t)
+	secret := at.rotatingToken("view", 0, 0)
+	before := config.APIAccess.Tokens[0]
+
+	next, got := at.rotate(secret)
+	if got.Error.Code != 0 || !strings.HasPrefix(next, apiTokenPrefix) || next == secret {
+		t.Fatalf("rotate: %+v next %q", got, next)
+	}
+	if !at.works(next) {
+		t.Fatal("the new secret does not work")
+	}
+	after := config.APIAccess.Tokens[0]
+	if after.ID != before.ID || after.Name != before.Name || after.Role != before.Role {
+		t.Fatalf("identity changed: %+v -> %+v", before, after)
+	}
+	if got := at.call("Bearer "+next, "setApiAccessEnabled"); got.status != http.StatusForbidden {
+		t.Errorf("rotation raised the reach of the token: status %d", got.status)
+	}
+}
+
+func TestOldSecretWorksUntilTheNewOneIsUsed(t *testing.T) {
+	at := setupAPIAccessTest(t)
+	secret := at.rotatingToken("view", 0, 0)
+	next, _ := at.rotate(secret)
+
+	// Both work, and the old one is still the current secret.
+	if !at.works(secret) {
+		t.Fatal("the old secret stopped before the new one was used")
+	}
+	if config.APIAccess.Tokens[0].PendingHash == "" {
+		t.Fatal("using the old secret dropped the pending secret")
+	}
+	if !at.works(next) {
+		t.Fatal("the new secret does not work")
+	}
+	if config.APIAccess.Tokens[0].PendingHash != "" {
+		t.Fatal("the new secret is still pending after its first use")
+	}
+	// Inside the overlap the old secret still works; it does not revoke.
+	at.now = at.now.Add(apiRotationOverlap)
+	if !at.works(secret) {
+		t.Fatal("the old secret failed inside the overlap")
+	}
+}
+
+func TestRetiredSecretRevokesTheToken(t *testing.T) {
+	at := setupAPIAccessTest(t)
+	secret := at.rotatingToken("view", 0, 0)
+	next, _ := at.rotate(secret)
+	if !at.works(next) {
+		t.Fatal("the new secret does not work")
+	}
+
+	at.now = at.now.Add(apiRotationOverlap + time.Second)
+	got := at.call("Bearer "+secret, "getDeviceID")
+	if got.status != http.StatusUnauthorized || !strings.Contains(got.Error.Message, "revoked") {
+		t.Fatalf("a retired secret: status %d message %q", got.status, got.Error.Message)
+	}
+	if len(config.APIAccess.Tokens) != 0 {
+		t.Fatal("the token survived the reuse of a retired secret")
+	}
+	if at.works(next) {
+		t.Fatal("the new secret still works after the reuse of a retired secret")
+	}
+}
+
+func TestRetiredSecretCannotRotate(t *testing.T) {
+	at := setupAPIAccessTest(t)
+	secret := at.rotatingToken("view", 0, 0)
+	next, _ := at.rotate(secret)
+	at.works(next)
+	if _, got := at.rotate(secret); got.Error.Code == 0 {
+		t.Fatal("a secret inside the overlap started another rotation")
+	}
+}
+
+func TestUnusedNewSecretExpiresAndRotationRepeats(t *testing.T) {
+	at := setupAPIAccessTest(t)
+	secret := at.rotatingToken("view", 0, 0)
+	lost, _ := at.rotate(secret)
+
+	at.now = at.now.Add(apiRotationPendingTTL + time.Second)
+	if at.works(lost) {
+		t.Fatal("an unused new secret worked after its time")
+	}
+	if !at.works(secret) {
+		t.Fatal("the current secret stopped when a new secret went unused")
+	}
+	again, got := at.rotate(secret)
+	if got.Error.Code != 0 || !at.works(again) {
+		t.Fatal("rotation did not start again after a lost secret")
+	}
+	if at.works(lost) {
+		t.Fatal("a replaced pending secret still works")
+	}
+}
+
+func TestRotationCannotPassTheEndOfTheToken(t *testing.T) {
+	at := setupAPIAccessTest(t)
+	secret := at.rotatingToken("view", 30, 90)
+	end := *config.APIAccess.Tokens[0].ChainEndsAt
+
+	for i := 0; i < 2; i++ {
+		at.now = at.now.Add(25 * 24 * time.Hour)
+		next, got := at.rotate(secret)
+		if got.Error.Code != 0 {
+			t.Fatalf("rotation %d: %+v", i, got.Error)
+		}
+		if !at.works(next) {
+			t.Fatalf("rotation %d: the new secret does not work", i)
+		}
+		secret = next
+		at.now = at.now.Add(apiRotationOverlap + time.Second)
+	}
+	token := config.APIAccess.Tokens[0]
+	if !token.ChainEndsAt.Equal(end) {
+		t.Fatal("rotation moved the end of the token")
+	}
+	if token.ExpiresAt.After(end) {
+		t.Fatalf("the expiry %s passes the end %s", token.ExpiresAt, end)
+	}
+
+	at.now = end
+	if got := at.call("Bearer "+secret, "getDeviceID"); got.status != http.StatusUnauthorized {
+		t.Fatalf("at the end: status %d", got.status)
+	}
+}
+
+func TestRotationNeedsALiveToken(t *testing.T) {
+	at := setupAPIAccessTest(t)
+	secret := at.rotatingToken("view", 7, 365)
+	at.now = at.now.Add(7 * 24 * time.Hour)
+	if _, got := at.rotate(secret); got.status != http.StatusUnauthorized {
+		t.Fatalf("an expired token rotated: status %d", got.status)
+	}
+}
+
+func TestRotationFromAWebSession(t *testing.T) {
+	setupAPIAccessTest(t)
+	if _, err := rpcRotateAPIToken(nil, nil); err == nil {
+		t.Fatal("a web session rotated a token")
+	}
+}
+
+func TestRotationStateIsHiddenFromTheTokenList(t *testing.T) {
+	at := setupAPIAccessTest(t)
+	secret := at.rotatingToken("view", 0, 0)
+	next, _ := at.rotate(secret)
+	state, err := json.Marshal(rpcGetAPIAccess())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, leak := range []string{secret, next, hashAPIToken(secret), hashAPIToken(next)} {
+		if strings.Contains(string(state), leak) {
+			t.Fatal("the token list contains a secret or a hash")
+		}
+	}
+	if !strings.Contains(string(state), `"rotationPending":true`) {
+		t.Fatalf("the token list does not show the rotation: %s", state)
+	}
+	saved, _ := os.ReadFile(configPath)
+	if strings.Contains(string(saved), next) {
+		t.Fatal("the config file contains the new secret")
+	}
+}
+
+func TestOldConfigWithoutRotationFieldsLoads(t *testing.T) {
+	var token APIToken
+	if err := json.Unmarshal([]byte(`{"id":"a","name":"n","role":"view","client":"c","hash":"h"}`), &token); err != nil {
+		t.Fatal(err)
+	}
+	if token.Rotatable || token.PendingHash != "" || token.ChainEndsAt != nil {
+		t.Fatalf("an old token gained rotation state: %+v", token)
 	}
 }

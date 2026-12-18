@@ -177,13 +177,14 @@ export default function AgentAccessSection() {
       hostname={hostname}
       throughCloud={!isOnDevice}
       onEnabledChange={enabled => void change("setApiAccessEnabled", { enabled })}
-      onCreate={async (name, role, client, expiresInDays) => {
+      onCreate={async (name, role, client, expiresInDays, maxChainDays) => {
         try {
           const created = await rpc<{ id: string; token: string }>("createApiToken", {
             name,
             role,
             client,
             expiresInDays: expiresInDays ?? 0,
+            ...(maxChainDays ? { rotatable: true, maxChainDays } : {}),
           });
           await refresh();
           return { id: created.id, secret: created.token };

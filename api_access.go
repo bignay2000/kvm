@@ -48,7 +48,38 @@ type APIToken struct {
 	Hash       string     `json:"hash"`
 	LastUsedAt *time.Time `json:"last_used_at,omitempty"`
 	ExpiresAt  *time.Time `json:"expires_at,omitempty"`
+
+	// Rotation. A token that a person created with rotation allowed can
+	// replace its own secret (see rpcRotateAPIToken). Rotation never changes
+	// the ID, the name, or the role.
+	Rotatable bool `json:"rotatable,omitempty"`
+	// ChainEndsAt is the absolute end of the token, fixed when the person
+	// creates it. Rotation never moves it.
+	ChainEndsAt *time.Time `json:"chain_ends_at,omitempty"`
+	// ExpiryDays is the lifetime that each rotation gives the token, capped at
+	// ChainEndsAt. 0 means the token lasts until ChainEndsAt.
+	ExpiryDays int `json:"expiry_days,omitempty"`
+	// PendingHash is the successor secret. Both secrets work until the
+	// successor is used once; then the successor becomes the current secret.
+	PendingHash      string     `json:"pending_hash,omitempty"`
+	PendingAt        *time.Time `json:"pending_at,omitempty"`
+	PendingExpiresAt *time.Time `json:"pending_expires_at,omitempty"`
+	// PreviousHash is the retired secret. If it shows up after the overlap,
+	// someone other than the owner holds it, and the token is revoked.
+	PreviousHash string     `json:"previous_hash,omitempty"`
+	PromotedAt   *time.Time `json:"promoted_at,omitempty"`
+
+	// slot is the secret that this request used. It is never stored.
+	slot apiSecretSlot
 }
+
+type apiSecretSlot int
+
+const (
+	apiSlotCurrent apiSecretSlot = iota
+	apiSlotPending
+	apiSlotPrevious
+)
 
 type APIAccessConfig struct {
 	Enabled bool       `json:"enabled"`
@@ -62,6 +93,11 @@ type APITokenInfo struct {
 	Client     string     `json:"client"`
 	LastUsedAt *time.Time `json:"lastUsedAt"`
 	ExpiresAt  *time.Time `json:"expiresAt"`
+
+	Rotatable       bool       `json:"rotatable"`
+	RotationPending bool       `json:"rotationPending"`
+	ChainEndsAt     *time.Time `json:"chainEndsAt,omitempty"`
+	RotatedAt       *time.Time `json:"rotatedAt,omitempty"`
 }
 
 type APIAccessState struct {
@@ -73,6 +109,15 @@ type APIAccessState struct {
 type APITokenCreated struct {
 	ID    string `json:"id"`
 	Token string `json:"token"`
+}
+
+// APITokenRotated is what rotateApiToken returns. The new secret is shown one
+// time only, like the secret of a new token.
+type APITokenRotated struct {
+	ID          string     `json:"id"`
+	Token       string     `json:"token"`
+	ExpiresAt   *time.Time `json:"expiresAt,omitempty"`
+	ChainEndsAt *time.Time `json:"chainEndsAt,omitempty"`
 }
 
 type APIPointer struct {
@@ -90,11 +135,18 @@ type APIActivity struct {
 }
 
 const (
-	apiTokenPrefix          = "jk_"
-	apiTokenNameMaxLength   = 64
-	apiLastUsedSaveInterval = time.Hour
-	apiHumanInputHold       = 5 * time.Second
-	apiTokenMaxExpiryDays   = 3650
+	apiTokenPrefix           = "jk_"
+	apiTokenNameMaxLength    = 64
+	apiLastUsedSaveInterval  = time.Hour
+	apiHumanInputHold        = 5 * time.Second
+	apiTokenMaxExpiryDays    = 3650
+	apiTokenDefaultChainDays = 365
+	// A new secret that nobody uses within this time is dropped. The current
+	// secret keeps working, so a caller that lost the new secret asks again.
+	apiRotationPendingTTL = 24 * time.Hour
+	// After the new secret is first used, the old one still works for this
+	// long, so requests that were already in flight do not fail.
+	apiRotationOverlap      = 30 * time.Second
 	apiPointerEventInterval = 50 * time.Millisecond
 	apiAbsMouseMax          = 32767
 
@@ -264,6 +316,11 @@ func rpcGetAPIAccess() APIAccessState {
 			Client:     token.Client,
 			LastUsedAt: token.LastUsedAt,
 			ExpiresAt:  token.ExpiresAt,
+
+			Rotatable:       token.Rotatable,
+			RotationPending: token.PendingHash != "",
+			ChainEndsAt:     token.ChainEndsAt,
+			RotatedAt:       token.PromotedAt,
 		}
 		if used, ok := apiLastUsed[token.ID]; ok {
 			info.LastUsedAt = &used
@@ -289,7 +346,7 @@ func rpcSetAPIAccessEnabled(enabled bool) error {
 	return nil
 }
 
-func rpcCreateAPIToken(name string, role string, client string, expiresInDays int) (*APITokenCreated, error) {
+func rpcCreateAPIToken(name string, role string, client string, expiresInDays int, rotatable bool, maxChainDays int) (*APITokenCreated, error) {
 	ensureConfigLoaded()
 	name = strings.TrimSpace(name)
 	if name == "" || len(name) > apiTokenNameMaxLength {
@@ -303,6 +360,15 @@ func rpcCreateAPIToken(name string, role string, client string, expiresInDays in
 	}
 	if expiresInDays < 0 || expiresInDays > apiTokenMaxExpiryDays {
 		return nil, fmt.Errorf("expiresInDays must be 0 to %d", apiTokenMaxExpiryDays)
+	}
+	if !rotatable && maxChainDays != 0 {
+		return nil, errors.New("maxChainDays needs rotatable")
+	}
+	if rotatable && maxChainDays == 0 {
+		maxChainDays = apiTokenDefaultChainDays
+	}
+	if maxChainDays < 0 || maxChainDays > apiTokenMaxExpiryDays {
+		return nil, fmt.Errorf("maxChainDays must be 1 to %d", apiTokenMaxExpiryDays)
 	}
 
 	id, err := randomHex(8)
@@ -327,13 +393,22 @@ func rpcCreateAPIToken(name string, role string, client string, expiresInDays in
 		expires := now.Add(time.Duration(expiresInDays) * 24 * time.Hour)
 		token.ExpiresAt = &expires
 	}
+	if rotatable {
+		chainEnd := now.Add(time.Duration(maxChainDays) * 24 * time.Hour)
+		token.Rotatable = true
+		token.ChainEndsAt = &chainEnd
+		token.ExpiryDays = expiresInDays
+		if token.ExpiresAt == nil || token.ExpiresAt.After(chainEnd) {
+			token.ExpiresAt = &chainEnd
+		}
+	}
 
 	apiAccessMu.Lock()
 	defer apiAccessMu.Unlock()
 	if err := replaceAPITokens(func(tokens []APIToken) []APIToken { return append(tokens, token) }); err != nil {
 		return nil, err
 	}
-	apiLogger.Info().Str("token", name).Str("role", role).Msg("API token created")
+	apiLogger.Info().Str("token", name).Str("role", role).Bool("rotatable", rotatable).Msg("API token created")
 	return &APITokenCreated{ID: id, Token: secret}, nil
 }
 
@@ -365,6 +440,81 @@ func rpcRevokeAPIToken(id string) error {
 	return nil
 }
 
+// revokeAPITokenLocked removes a token. The caller holds apiAccessMu.
+func revokeAPITokenLocked(id string) {
+	if err := replaceAPITokens(func(tokens []APIToken) []APIToken {
+		kept := tokens[:0]
+		for _, token := range tokens {
+			if token.ID != id {
+				kept = append(kept, token)
+			}
+		}
+		return kept
+	}); err != nil {
+		apiLogger.Error().Err(err).Msg("failed to save the revocation of an API token")
+		return
+	}
+	delete(apiLastUsed, id)
+}
+
+// rpcRotateAPIToken lets a token replace its own secret, with the pattern of
+// refresh token rotation (RFC 9700, section 4.14): it returns a new secret,
+// the old secret keeps working until the new one is used once, and a retired
+// secret that is used after that revokes the token. It follows the guidance of
+// RFC 6819 (limit the lifetime of credentials) in that a person fixes the end
+// of the token when they create it, and no rotation moves that end.
+//
+// Only a token that a person created with rotation allowed can do this, and
+// only for itself, so a rotation can never raise a role or touch another token.
+func rpcRotateAPIToken(_ *Session, token *APIToken) (*APITokenRotated, error) {
+	if token == nil {
+		return nil, errors.New("only an API token can rotate itself; in the web UI, create a new token instead")
+	}
+	ensureConfigLoaded()
+	apiAccessMu.Lock()
+	defer apiAccessMu.Unlock()
+
+	if token.slot == apiSlotPrevious {
+		return nil, errors.New("this secret was already replaced; use the new secret")
+	}
+	index := slices.IndexFunc(config.APIAccess.Tokens, func(stored APIToken) bool { return stored.ID == token.ID })
+	if index < 0 {
+		return nil, apiRevokedError()
+	}
+	stored := config.APIAccess.Tokens[index]
+	if !stored.Rotatable || stored.ChainEndsAt == nil {
+		return nil, errors.New("this token was not created with rotation allowed; a person can create a token with rotation in the JetKVM settings")
+	}
+
+	now := apiNow().UTC()
+	if !now.Before(*stored.ChainEndsAt) {
+		return nil, fmt.Errorf("this token reached its final end on %s; a person must create a new token", stored.ChainEndsAt.UTC().Format(time.DateOnly))
+	}
+	expires := *stored.ChainEndsAt
+	if stored.ExpiryDays > 0 {
+		if renewed := now.Add(time.Duration(stored.ExpiryDays) * 24 * time.Hour); renewed.Before(expires) {
+			expires = renewed
+		}
+	}
+
+	secret, err := randomHex(24)
+	if err != nil {
+		return nil, err
+	}
+	secret = apiTokenPrefix + secret
+	hash := hashAPIToken(secret)
+	if err := replaceAPITokens(func(tokens []APIToken) []APIToken {
+		tokens[index].PendingHash = hash
+		tokens[index].PendingAt = &now
+		tokens[index].PendingExpiresAt = &expires
+		return tokens
+	}); err != nil {
+		return nil, err
+	}
+	apiLogger.Info().Str("token", stored.Name).Msg("API token rotation started")
+	return &APITokenRotated{ID: stored.ID, Token: secret, ExpiresAt: &expires, ChainEndsAt: stored.ChainEndsAt}, nil
+}
+
 func authenticateAPIToken(authorization string) (*APIToken, *apiError) {
 	ensureConfigLoaded()
 	apiAccessMu.Lock()
@@ -382,9 +532,13 @@ func authenticateAPIToken(authorization string) (*APIToken, *apiError) {
 	hash := []byte(hashAPIToken(strings.TrimSpace(secret)))
 	var match *APIToken
 	for i := range config.APIAccess.Tokens {
-		if subtle.ConstantTimeCompare(hash, []byte(config.APIAccess.Tokens[i].Hash)) == 1 {
-			token := config.APIAccess.Tokens[i]
-			match = &token
+		stored := &config.APIAccess.Tokens[i]
+		for slot, candidate := range map[apiSecretSlot]string{apiSlotCurrent: stored.Hash, apiSlotPending: stored.PendingHash, apiSlotPrevious: stored.PreviousHash} {
+			if candidate != "" && subtle.ConstantTimeCompare(hash, []byte(candidate)) == 1 {
+				token := *stored
+				token.slot = slot
+				match = &token
+			}
 		}
 	}
 	if match == nil {
@@ -392,8 +546,50 @@ func authenticateAPIToken(authorization string) (*APIToken, *apiError) {
 	}
 
 	now := apiNow()
+	switch match.slot {
+	case apiSlotPending:
+		if match.PendingAt == nil || now.Sub(*match.PendingAt) > apiRotationPendingTTL {
+			return nil, apiRevokedError()
+		}
+		// The new secret is judged by the expiry that rotation gave it.
+		match.ExpiresAt = match.PendingExpiresAt
+	case apiSlotPrevious:
+		if match.PromotedAt != nil && now.Sub(*match.PromotedAt) <= apiRotationOverlap {
+			match.slot = apiSlotPrevious
+			break
+		}
+		// A retired secret came back after the overlap. The owner has the new
+		// secret, so another party has this one: end the whole token.
+		revokeAPITokenLocked(match.ID)
+		apiLogger.Warn().Str("token", match.Name).Msg("a retired API token secret was used again; the token was revoked")
+		return nil, &apiError{Status: http.StatusUnauthorized, Code: apiErrUnauthorized, Message: fmt.Sprintf("A retired secret of the token %q was used again, so the token was revoked. A person must create a new token in the JetKVM settings.", match.Name)}
+	}
 	if apiErr := apiExpiredError(match, now); apiErr != nil {
 		return nil, apiErr
+	}
+
+	if match.slot == apiSlotPending {
+		promoted := now.UTC()
+		if err := replaceAPITokens(func(tokens []APIToken) []APIToken {
+			for i := range tokens {
+				if tokens[i].ID != match.ID {
+					continue
+				}
+				tokens[i].PreviousHash = tokens[i].Hash
+				tokens[i].Hash = tokens[i].PendingHash
+				tokens[i].ExpiresAt = tokens[i].PendingExpiresAt
+				tokens[i].PendingHash, tokens[i].PendingAt, tokens[i].PendingExpiresAt = "", nil, nil
+				tokens[i].PromotedAt = &promoted
+			}
+			return tokens
+		}); err != nil {
+			// The new secret keeps working as a pending secret; the next call
+			// tries to save the switch again.
+			apiLogger.Warn().Err(err).Msg("failed to save the rotation of an API token")
+		} else {
+			apiLogger.Info().Str("token", match.Name).Msg("API token rotated")
+		}
+		match.slot = apiSlotCurrent
 	}
 
 	apiLastUsed[match.ID] = now

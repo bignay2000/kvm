@@ -235,9 +235,47 @@ write the list.
   reloads the web UI, or when a different browser connects.
 - **Tokens can expire.** A token with an expiry date stops on that date. Create a
   new token in the web UI.
+- **A token can rotate itself.** When a person creates a token with
+  **Rotation** on, the token can call `rotateApiToken` and get a new secret for
+  the same token. The ID, the name, and the role stay the same. See
+  [Rotating a token](#rotating-a-token).
 - **The name of the token is visible.** While a token sends input or takes a
   screenshot, the web UI shows a border around the screen, the name of the
   token, and its last action.
+
+## Rotating a token
+
+A script that runs for months can replace its own secret, so a leaked secret
+stops working without a person in the loop. The method follows the rotation of
+refresh tokens in [RFC 9700](https://www.rfc-editor.org/rfc/rfc9700) (section
+4.14) and limits the lifetime of the credential as
+[RFC 6819](https://www.rfc-editor.org/rfc/rfc6819) advises.
+
+A person turns this on for each token: **Rotation** in the web UI, or
+`rotatable` and `maxChainDays` in `createApiToken`. Other tokens cannot rotate.
+
+1. The token calls `rotateApiToken`. The JetKVM returns a new secret one time
+   only, with the new `expiresAt` and the `chainEndsAt` of the token.
+1. Store the new secret, then use it for a call. Both secrets work until then.
+1. At the first call with the new secret, the new secret becomes the secret of
+   the token and the old secret stops. For 30 seconds the old secret still
+   works, so calls that were already in flight do not fail.
+1. If nobody uses the new secret within 24 hours, the JetKVM drops it. The old
+   secret kept working, so call `rotateApiToken` again. A script that crashes
+   before it saves the new secret loses nothing.
+
+Rules:
+
+- A token can rotate only itself, and rotation never changes the role.
+- `chainEndsAt` is fixed when the person creates the token. Rotation moves the
+  expiry date, with the same `expiresInDays` as the token had at the start, but
+  never past `chainEndsAt`. After that date a person must create a new token.
+- If the old secret is used after the 30 seconds, the JetKVM treats it as
+  stolen and revokes the token, so the new secret stops too. A person must
+  create a new token.
+- A token with an expiry date must rotate before it expires.
+- With `http://`, the new secret is sent as clear text, like every secret. Rotate
+  only on a network that you trust, or use the Tailscale address.
 
 ## Security
 
@@ -295,6 +333,7 @@ go test -run TestAPIReferenceIsCurrent -update-api-reference .
 | `getVideoState` |  | object |
 | `getVirtualMediaState` |  | object |
 | `listStorageFiles` |  | object |
+| `rotateApiToken` |  | object |
 
 ### Control
 
@@ -433,7 +472,7 @@ go test -run TestAPIReferenceIsCurrent -update-api-reference .
 
 | Method | Parameters | Result |
 |---|---|---|
-| `createApiToken` | `name`: string, `role`: string, `client`: string, `expiresInDays?`: number | object |
+| `createApiToken` | `name`: string, `role`: string, `client`: string, `expiresInDays?`: number, `rotatable?`: boolean, `maxChainDays?`: number | object |
 | `emitTestLog` | `level`: string |  |
 | `getApiAccess` |  | object |
 | `getLocalAccess` |  | object |

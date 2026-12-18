@@ -57,6 +57,7 @@ interface AgentAccessSettingsProps {
     role: AgentRole,
     client: AgentClientId,
     expiresInDays: number | null,
+    maxChainDays: number | null,
   ) => Promise<{ id: string; secret: string } | null>;
   readonly onRevoke: (id: string) => void;
 }
@@ -236,6 +237,14 @@ const expiryOptions = [
   { value: "30", label: "30 days" },
   { value: "90", label: "90 days" },
   { value: "never", label: "Never" },
+];
+
+// A token can replace its own secret (rotateApiToken), but never past this end.
+const rotationOptions = [
+  { value: "off", label: "Off" },
+  { value: "90", label: "Up to 90 days" },
+  { value: "365", label: "Up to 1 year" },
+  { value: "1095", label: "Up to 3 years" },
 ];
 
 function expiry(date: Date | null) {
@@ -436,6 +445,7 @@ function ConnectFlow({
   const [name, setName] = useState("");
   const [connection, setConnection] = useState<Connection | null>(null);
   const [expires, setExpires] = useState(kind === "api" ? "never" : "30");
+  const [rotation, setRotation] = useState("off");
   const [url, setUrl] = useState<string | null>(null);
   const selectedHost = hostOf(url ?? defaultAddress);
   const address = addresses.find(option => hostOf(option.url) === selectedHost) ?? addresses[0];
@@ -461,6 +471,7 @@ function ConnectFlow({
       role,
       client.id,
       expires === "never" ? null : Number(expires),
+      kind === "api" && rotation !== "off" ? Number(rotation) : null,
     );
     createStarted.current = false;
     setCreating(false);
@@ -698,9 +709,22 @@ function ConnectFlow({
               options={expiryOptions}
               onChange={next => setExpires(next)}
             />
+            {kind === "api" && (
+              <Select
+                size="SM"
+                label="Rotation"
+                value={rotation}
+                disabled={creating}
+                options={rotationOptions}
+                onChange={next => setRotation(next)}
+              />
+            )}
           </div>
           <div className="text-xs text-ink-muted">
             The name shows on the screen while the token is in use.
+            {kind === "api" &&
+              rotation !== "off" &&
+              " The token can replace its own secret with rotateApiToken. The old secret stops when the new one is first used, and the token ends for good at the limit."}
           </div>
         </div>
       </Step>
